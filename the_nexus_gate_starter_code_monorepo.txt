@@ -1,0 +1,612 @@
+# The NexusGate — Starter Monorepo
+
+This document contains a **starter codebase** for The NexusGate MVP: frontend (React + Vite + Tailwind), backend (Node.js + Express + Socket.IO), database schema (PostgreSQL), and a cron refresh script. It's intentionally minimal but fully functional for an MVP.
+
+---
+
+## Project file tree
+
+```
+nexusgate-starter/
+├── README.md
+├── .env.example
+├── backend/
+│   ├── package.json
+│   ├── index.js                # Express + Socket.IO server
+│   ├── routes/
+│   │   ├── games.js
+│   │   └── chat.js
+│   ├── jobs/
+│   │   └── refreshGames.js     # cron job to refresh games every 24h
+│   └── db/
+│       └── schema.sql
+├── frontend/
+│   ├── package.json
+│   ├── index.html
+│   ├── vite.config.js
+│   ├── tailwind.config.cjs
+│   ├── postcss.config.cjs
+│   └── src/
+│       ├── main.jsx
+│       ├── App.jsx
+│       ├── pages/
+│       │   ├── Home.jsx
+│       │   └── GamePage.jsx
+│       ├── components/
+│       │   ├── GameCard.jsx
+│       │   └── ChatBox.jsx
+│       └── styles.css
+└── deploy-notes.md
+```
+
+---
+
+# 1) README (short)
+
+```markdown
+# The NexusGate - Starter
+
+## Overview
+This repo is a minimal starter implementing:
+- React frontend (Vite + Tailwind) with dark theme and grid/pinned layout
+- Node.js backend (Express) exposing games API and Socket.IO chat
+- PostgreSQL schema for games, news, chats, threads
+- Cron job to refresh games every 24 hours using external game API (RAWG or similar)
+
+## Run locally (quick)
+1. Create a PostgreSQL database and a .env (see .env.example)
+2. From `/backend`: `npm install` then `npm run start` (or `npm run dev`)
+3. From `/frontend`: `npm install` then `npm run dev`
+
+## Notes
+- Replace API_KEY placeholders for RAWG or Steam.
+- The cron job uses `node-cron` to schedule daily refresh.
+- Chat uses Socket.IO. In production consider Redis adapter for scaling.
+```
+```
+
+---
+
+# 2) .env.example
+
+```
+# backend
+PORT=4000
+DATABASE_URL=postgresql://user:password@localhost:5432/nexusgate
+RAWG_API_KEY=your_rawg_api_key_here
+JWT_SECRET=change_this
+```
+
+---
+
+# 3) Backend package.json
+
+```json
+{
+  "name": "nexusgate-backend",
+  "version": "0.1.0",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "nodemon index.js"
+  },
+  "dependencies": {
+    "axios": "^1.5.0",
+    "cors": "^2.8.5",
+    "express": "^4.18.2",
+    "pg": "^8.11.0",
+    "socket.io": "^4.8.1",
+    "node-cron": "^3.0.2"
+  },
+  "devDependencies": {
+    "nodemon": "^2.0.22"
+  }
+}
+```
+
+---
+
+# 4) Backend: index.js (Express + Socket.IO + Cron starter)
+
+```js
+// backend/index.js
+require('dotenv').config();
+const express = require('express');
+const http = require('http');
+const cors = require('cors');
+const { Server } = require('socket.io');
+const gamesRouter = require('./routes/games');
+const chatRouter = require('./routes/chat');
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+app.use('/api/games', gamesRouter);
+app.use('/api/chat', chatRouter);
+
+const server = http.createServer(app);
+const io = new Server(server, {
+  cors: { origin: '*' }
+});
+
+// Basic in-memory chat rooms for MVP
+io.on('connection', (socket) => {
+  console.log('socket connected', socket.id);
+
+  socket.on('join', (room) => {
+    socket.join(room);
+    socket.to(room).emit('system', `${socket.id} joined ${room}`);
+  });
+
+  socket.on('message', (payload) => {
+    const { room, user, text } = payload;
+    io.to(room).emit('message', { user, text, ts: Date.now() });
+  });
+
+  socket.on('disconnect', () => {
+    console.log('socket disconnected', socket.id);
+  });
+});
+
+const PORT = process.env.PORT || 4000;
+server.listen(PORT, () => console.log(`Backend listening on ${PORT}`));
+
+// Start cron job
+const refresh = require('./jobs/refreshGames');
+refresh.start();
+```
+
+---
+
+# 5) Backend route: routes/games.js (minimal)
+
+```js
+// backend/routes/games.js
+const express = require('express');
+const router = express.Router();
+const { Pool } = require('pg');
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+
+// GET /api/games - returns pinned + others
+router.get('/', async (req, res) => {
+  try {
+    const pinned = await pool.query('SELECT * FROM games WHERE pinned = true ORDER BY player_count DESC LIMIT 5');
+    const others = await pool.query('SELECT * FROM games WHERE pinned = false ORDER BY title LIMIT 100');
+    res.json({ pinned: pinned.rows, others: others.rows });
+  } catch (e) {
+    console.error(e);
+    res.status(500).send('db error');
+  }
+});
+
+// GET /api/games/:id
+router.get('/:id', async (req, res) => {
+  const id = req.params.id;
+  try {
+    const game = await pool.query('SELECT * FROM games WHERE id = $1', [id]);
+    if (!game.rows[0]) return res.status(404).send('not found');
+    const news = await pool.query('SELECT * FROM news WHERE game_id = $1 ORDER BY published_at DESC LIMIT 20', [id]);
+    res.json({ game: game.rows[0], news: news.rows });
+  } catch (e) {
+    console.error(e);
+    res.status(500).send('db error');
+  }
+});
+
+module.exports = router;
+```
+
+---
+
+# 6) Backend route: routes/chat.js (minimal - fetch history)
+
+```js
+// backend/routes/chat.js
+const express = require('express');
+const router = express.Router();
+const { Pool } = require('pg');
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+
+router.get('/:roomId', async (req, res) => {
+  const roomId = req.params.roomId;
+  try {
+    const q = await pool.query('SELECT * FROM chat_messages WHERE room_id = $1 ORDER BY created_at DESC LIMIT 200', [roomId]);
+    res.json(q.rows.reverse());
+  } catch (e) {
+    console.error(e);
+    res.status(500).send('db error');
+  }
+});
+
+module.exports = router;
+```
+
+---
+
+# 7) Backend job: jobs/refreshGames.js
+
+```js
+// backend/jobs/refreshGames.js
+require('dotenv').config();
+const cron = require('node-cron');
+const axios = require('axios');
+const { Pool } = require('pg');
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+
+async function refreshOnce() {
+  console.log('Running daily game refresh...');
+  try {
+    // Using RAWG as an example: https://api.rawg.io/docs/
+    const apiKey = process.env.RAWG_API_KEY;
+    if (!apiKey) return console.warn('RAWG_API_KEY missing in env');
+
+    const res = await axios.get(`https://api.rawg.io/api/games?key=${apiKey}&page_size=40`);
+    const games = res.data.results || [];
+
+    for (const g of games) {
+      // upsert game basic info
+      await pool.query(
+        `INSERT INTO games(id, title, description, image_url, pinned, player_count, created_at, updated_at)
+         VALUES($1,$2,$3,$4,false,0,now(),now())
+         ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, description = EXCLUDED.description, image_url = EXCLUDED.image_url, updated_at = now()`,
+        [g.id, g.name, g.slug || '', g.background_image || null]
+      );
+    }
+
+    console.log('Refresh complete.');
+  } catch (e) {
+    console.error('refresh failed', e.message || e);
+  }
+}
+
+module.exports = {
+  start: () => {
+    // run once on startup
+    refreshOnce();
+    // schedule every 24 hours
+    cron.schedule('0 3 * * *', () => { // runs at 03:00 UTC daily
+      refreshOnce();
+    });
+  }
+};
+```
+
+---
+
+# 8) Backend DB schema (db/schema.sql)
+
+```sql
+-- backend/db/schema.sql
+CREATE TABLE IF NOT EXISTS games (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  description TEXT,
+  image_url TEXT,
+  pinned BOOLEAN DEFAULT FALSE,
+  player_count INTEGER DEFAULT 0,
+  created_at TIMESTAMP DEFAULT now(),
+  updated_at TIMESTAMP DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS news (
+  id SERIAL PRIMARY KEY,
+  game_id TEXT REFERENCES games(id) ON DELETE CASCADE,
+  title TEXT,
+  content TEXT,
+  url TEXT,
+  published_at TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id SERIAL PRIMARY KEY,
+  room_id TEXT,
+  username TEXT,
+  message TEXT,
+  created_at TIMESTAMP DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS threads (
+  id SERIAL PRIMARY KEY,
+  game_id TEXT REFERENCES games(id) ON DELETE CASCADE,
+  title TEXT,
+  content TEXT,
+  username TEXT,
+  created_at TIMESTAMP DEFAULT now()
+);
+```
+
+---
+
+# 9) Frontend package.json
+
+```json
+{
+  "name": "nexusgate-frontend",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "axios": "^1.5.0",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "socket.io-client": "^4.8.1"
+  },
+  "devDependencies": {
+    "vite": "^5.0.0",
+    "tailwindcss": "^3.5.0",
+    "postcss": "^8.4.21",
+    "autoprefixer": "^10.4.14"
+  }
+}
+```
+
+---
+
+# 10) Frontend: src/main.jsx
+
+```jsx
+// frontend/src/main.jsx
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import App from './App';
+import './styles.css';
+
+createRoot(document.getElementById('root')).render(<App />);
+```
+
+---
+
+# 11) Frontend: src/App.jsx (layout + routes)
+
+```jsx
+// frontend/src/App.jsx
+import React from 'react';
+import Home from './pages/Home';
+import GamePage from './pages/GamePage';
+
+// Simple router substitute for MVP (use react-router in production)
+const path = window.location.pathname;
+const App = () => {
+  if (path.startsWith('/game/')) {
+    const id = path.split('/game/')[1];
+    return <GamePage gameId={id} />;
+  }
+  return <Home />;
+};
+
+export default App;
+```
+
+---
+
+# 12) Frontend: src/pages/Home.jsx
+
+```jsx
+// frontend/src/pages/Home.jsx
+import React, { useEffect, useState } from 'react';
+import axios from 'axios';
+import GameCard from '../components/GameCard';
+import ChatBox from '../components/ChatBox';
+
+export default function Home() {
+  const [data, setData] = useState({ pinned: [], others: [] });
+
+  useEffect(() => {
+    axios.get(`${import.meta.env.VITE_API_BASE || 'http://localhost:4000'}/api/games`).then(r => setData(r.data)).catch(console.error);
+  }, []);
+
+  return (
+    <div className="min-h-screen p-8 bg-gradient-to-b from-black to-gray-900 text-gray-100">
+      <header className="flex items-center justify-between mb-6">
+        <h1 className="text-3xl font-bold">The NexusGate</h1>
+      </header>
+
+      <section className="mb-6">
+        <h2 className="text-xl mb-3">Pinned Games</h2>
+        <div className="grid grid-cols-3 gap-4">
+          {data.pinned.map(g => <GameCard key={g.id} game={g} />)}
+        </div>
+      </section>
+
+      <section>
+        <h2 className="text-xl mb-3">All Games</h2>
+        <div className="grid grid-cols-4 gap-4">
+          {data.others.map(g => <GameCard key={g.id} game={g} />)}
+        </div>
+      </section>
+
+      <ChatBox roomId={'global'} />
+    </div>
+  );
+}
+```
+
+---
+
+# 13) Frontend: src/pages/GamePage.jsx
+
+```jsx
+// frontend/src/pages/GamePage.jsx
+import React, { useEffect, useState } from 'react';
+import axios from 'axios';
+import ChatBox from '../components/ChatBox';
+
+export default function GamePage({ gameId }) {
+  const [data, setData] = useState(null);
+
+  useEffect(() => {
+    axios.get(`${import.meta.env.VITE_API_BASE || 'http://localhost:4000'}/api/games/${gameId}`).then(r => setData(r.data)).catch(console.error);
+  }, [gameId]);
+
+  if (!data) return <div className="p-8 text-gray-400">Loading...</div>;
+
+  const { game, news } = data;
+
+  return (
+    <div className="min-h-screen p-8 bg-gradient-to-b from-black to-gray-900 text-gray-100">
+      <header className="mb-6">
+        <h1 className="text-4xl font-bold">{game.title}</h1>
+      </header>
+
+      <div className="grid grid-cols-3 gap-6">
+        <div className="col-span-2">
+          {/* Trailer placeholder: embed a random gameplay trailer URL when available */}
+          <div className="bg-gray-800 rounded-md p-4 mb-4">
+            <div className="aspect-video bg-black flex items-center justify-center">Trailer / Gameplay Placeholder</div>
+          </div>
+
+          <div className="bg-gray-800 rounded-md p-4">
+            <h3 className="text-xl mb-2">Discussion</h3>
+            {/* Minimal thread list - in MVP this could be linear posts */}
+            <div className="space-y-3">
+              <div className="p-3 bg-gray-700 rounded">User1: Love this game!</div>
+              <div className="p-3 bg-gray-700 rounded">User2: Tips for beginners...</div>
+            </div>
+          </div>
+        </div>
+
+        <aside className="col-span-1">
+          <div className="bg-gray-800 rounded-md p-4 mb-4">
+            <h3 className="text-lg font-semibold mb-2">Game Info</h3>
+            <div className="text-sm text-gray-300 space-y-1">
+              <div><strong>Genre:</strong> Action</div>
+              <div><strong>Developer:</strong> Placeholder Devs</div>
+              <div><strong>Release:</strong> 2025-01-01</div>
+              <div><strong>Platforms:</strong> PC, PS5, Xbox</div>
+            </div>
+          </div>
+
+          <div className="bg-gray-800 rounded-md p-4">
+            <h3 className="text-lg font-semibold mb-2">Official Website</h3>
+            <a className="text-blue-300 underline" href={`https://example.com`} target="_blank" rel="noreferrer">Visit official site</a>
+          </div>
+        </aside>
+      </div>
+
+      <ChatBox roomId={`game-${gameId}`} />
+    </div>
+  );
+}
+```
+
+---
+
+# 14) Frontend: src/components/GameCard.jsx
+
+```jsx
+// frontend/src/components/GameCard.jsx
+import React from 'react';
+
+export default function GameCard({ game }) {
+  function open() {
+    window.location.href = `/game/${game.id}`;
+  }
+  return (
+    <div onClick={open} className="cursor-pointer bg-gray-800 rounded p-3 hover:shadow-lg">
+      <div className="h-40 bg-gray-700 rounded mb-2 flex items-center justify-center">Image</div>
+      <div className="font-semibold">{game.title}</div>
+      <div className="text-xs text-gray-400">{game.player_count || 0} players</div>
+    </div>
+  );
+}
+```
+
+---
+
+# 15) Frontend: src/components/ChatBox.jsx (Socket.IO client)
+
+```jsx
+// frontend/src/components/ChatBox.jsx
+import React, { useEffect, useState } from 'react';
+import { io } from 'socket.io-client';
+import axios from 'axios';
+
+const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:4000';
+
+export default function ChatBox({ roomId = 'global' }) {
+  const [socket, setSocket] = useState(null);
+  const [messages, setMessages] = useState([]);
+  const [text, setText] = useState('');
+  const [user, setUser] = useState(() => 'Guest' + Math.floor(Math.random()*999));
+
+  useEffect(() => {
+    const s = io(API_BASE);
+    setSocket(s);
+
+    s.emit('join', roomId);
+
+    s.on('message', (m) => setMessages(prev => [...prev, m]));
+    s.on('system', (m) => setMessages(prev => [...prev, { user: 'system', text: m }]));
+
+    // fetch recent history
+    axios.get(`${API_BASE}/api/chat/${roomId}`).then(r => setMessages(r.data)).catch(()=>{});
+
+    return () => s.disconnect();
+  }, [roomId]);
+
+  function send() {
+    if (!text || !socket) return;
+    socket.emit('message', { room: roomId, user, text });
+    setText('');
+  }
+
+  return (
+    <div className="fixed bottom-4 right-4 w-96 bg-gray-900 p-3 rounded shadow-lg">
+      <div className="font-semibold mb-2">Chat — {roomId}</div>
+      <div className="h-40 overflow-y-auto mb-2 bg-gray-800 p-2 rounded">
+        {messages.map((m, i) => (
+          <div key={i} className="text-sm"><strong>{m.user || 'Anon'}:</strong> {m.text}</div>
+        ))}
+      </div>
+      <div className="flex gap-2">
+        <input value={text} onChange={e=>setText(e.target.value)} className="flex-1 p-2 rounded bg-gray-800" placeholder="Type a message.." />
+        <button onClick={send} className="px-3 py-2 bg-blue-600 rounded">Send</button>
+      </div>
+    </div>
+  );
+}
+```
+
+---
+
+# 16) Frontend: styles & Tailwind (basic)
+
+**tailwind.config.cjs** and **postcss.config.cjs** should be standard; styles.css should import tailwind and set dark theme.
+
+```css
+/* frontend/src/styles.css */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body { @apply bg-gradient-to-b from-black to-gray-900 text-gray-100; }
+```
+
+---
+
+# 17) Deploy notes (deploy-notes.md)
+
+```
+1. Create Postgres DB (Supabase or Railway) and run schema.sql
+2. Add .env variables to backend service: DATABASE_URL and RAWG_API_KEY
+3. Deploy backend to Railway/Render
+4. Deploy frontend to Vercel; set VITE_API_BASE to backend URL
+5. Enable persistent storage or Redis for chat scaling (optional)
+6. Monitor API rate limits for RAWG/Steam; consider caching layer
+```
+
+---
+
+# Final notes and next steps
+- This starter is intentionally minimal to get you live fast. Replace placeholder sections (trailer embedding, player counts) with richer integrations as you scale.
+- If you want, I can:
+  - generate the actual repository ZIP and provide a download link, or
+  - push this starter to a GitHub repo structure (I can give you the files to paste), or
+  - implement one of the pieces now (for example: fully functional backend + DB seed and a working frontend page).
+
+Which of these do you want me to do next? (I can generate the repo files now.)
